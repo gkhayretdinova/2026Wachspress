@@ -1,0 +1,519 @@
+"""
+Section 7 — Expériences numériques (Version Finale)
+Wachspress k=1, Wachspress k=2 (Serendip) et Q1 standard sur maillages perturbés.
+Résout -Δu = f sur (0,1)², u=0 sur ∂Ω,  u_ex = sin(πx)sin(πy). CAS SIMPLE
+
+Génère les Tableaux 2, 3, 4, la Remarque 7.1, et les Figures 10 et 11.
+"""
+import numpy as np
+import scipy.sparse as sp
+import scipy.sparse.linalg as spla
+import matplotlib.pyplot as plt
+from matplotlib.patches import Polygon as MplPolygon
+from matplotlib.collections import PatchCollection
+import warnings
+warnings.filterwarnings('ignore')
+
+# ── Maillage (tester gmsh pour faire des exemples plus compliques???)
+
+def make_perturbed_mesh(n, alpha=0.30):
+    """Maillage quadrilatéral n×n perturbé sur (0,1)² (formule (53) de l'article)."""
+    h = 1.0 / n
+    xs = np.linspace(0, 1, n + 1)
+    ys = np.linspace(0, 1, n + 1)
+    nodes, idx, k = [], {}, 0
+    for j in range(n + 1):
+        for i in range(n + 1):
+            x, y = xs[i], ys[j]
+            if not (i == 0 or i == n or j == 0 or j == n):
+                x += alpha * h * np.sin(np.pi * i / n) * np.sin(np.pi * j / n)
+                y += alpha * h * np.sin(2 * np.pi * i / n) * np.cos(np.pi * j / n)
+            nodes.append([x, y])
+            idx[(i, j)] = k
+            k += 1
+    nodes = np.array(nodes)
+    quads = np.array([[idx[(i,j)], idx[(i+1,j)], idx[(i+1,j+1)], idx[(i,j+1)]]
+                      for j in range(n) for i in range(n)], dtype=int)
+    return nodes, quads
+
+# ── Base Q1 de référence cas simple
+
+def q1_ref_basis(xi, eta):
+    """Base Q1 sur [-1,1]², forme (P,4)."""
+    xi, eta = np.asarray(xi), np.asarray(eta)
+    return np.stack([0.25*(1-xi)*(1-eta), 0.25*(1+xi)*(1-eta),
+                     0.25*(1+xi)*(1+eta), 0.25*(1-xi)*(1+eta)], axis=-1)
+
+def q1_ref_grad(xi, eta):
+    """∇_ξ de la base Q1, forme (P,4,2)."""
+    xi, eta = np.asarray(xi), np.asarray(eta)
+    dxi  = np.stack([-0.25*(1-eta),  0.25*(1-eta),  0.25*(1+eta), -0.25*(1+eta)], axis=-1)
+    deta = np.stack([-0.25*(1-xi),  -0.25*(1+xi),   0.25*(1+xi),   0.25*(1-xi)], axis=-1)
+    return np.stack([dxi, deta], axis=-1)
+
+def ref_to_phys(verts, xi, eta):
+    """Coordonnées physiques via l'application Q1 isoparamétrique."""
+    return q1_ref_basis(xi, eta) @ verts
+
+def jacobian(verts, xi, eta):
+    """Jacobien J et det(J) de l'application Q1."""
+    dN = q1_ref_grad(xi, eta)
+    J = np.zeros((len(xi), 2, 2))
+    J[:, :, 0] = dN[:, :, 0] @ verts
+    J[:, :, 1] = dN[:, :, 1] @ verts
+    return J, J[:, 0, 0]*J[:, 1, 1] - J[:, 0, 1]*J[:, 1, 0]
+
+def _jinv(J, det):
+    """Inverse 2×2 batchée."""
+    Ji = np.zeros_like(J)
+    Ji[:, 0, 0] =  J[:, 1, 1] / det;  Ji[:, 0, 1] = -J[:, 0, 1] / det
+    Ji[:, 1, 0] = -J[:, 1, 0] / det;  Ji[:, 1, 1] =  J[:, 0, 0] / det
+    return Ji
+
+# ── Quadrature de Gauss 
+
+def gauss_2d(n):
+    """Règle de Gauss–Legendre tensorielle n×n sur [-1,1]²."""
+    xg, wg = np.polynomial.legendre.leggauss(n)
+    Xi, Eta = np.meshgrid(xg, xg)
+    Wi, Wj  = np.meshgrid(wg, wg)
+    return Xi.ravel(), Eta.ravel(), (Wi * Wj).ravel()
+
+# ── Wachspress degré 1 
+
+def _edge_form(v_i, v_ip1, pts):
+    """Forme d'arête ℓ_i(x) = n_i · (x - v_i), normale unitaire intérieure."""
+    d = v_ip1 - v_i
+    ni = np.array([-d[1], d[0]]) / np.linalg.norm(d)
+    return (pts - v_i) @ ni
+
+def wachspress_weights(verts, pts):
+    """Fonctions de base φ_i de Wachspress, forme (P,4)."""
+    n = len(verts)
+    ell = np.zeros((len(pts), n))
+    C   = np.zeros(n)
+    for i in range(n):
+        ell[:, i] = _edge_form(verts[i], verts[(i+1)%n], pts)
+        a, b, c = verts[(i-1)%n], verts[i], verts[(i+1)%n]
+        C[i] = 0.5 * abs((b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0]))
+    w = np.zeros((len(pts), n))
+    for i in range(n):
+        denom = ell[:, (i-1)%n] * ell[:, i]
+        w[:, i] = C[i] / np.where(np.abs(denom) < 1e-300, 1e-300, denom)
+    return w / w.sum(axis=1, keepdims=True)
+
+def wachspress_grad(verts, pts):
+    """Gradients ∇φ_i de Wachspress, forme (P,4,2)."""
+    n, P = 4, len(pts)
+    ell  = np.zeros((P, n))
+    dell = np.zeros((n, 2))
+    C    = np.zeros(n)
+    for i in range(n):
+        d = verts[(i+1)%n] - verts[i]
+        dell[i] = np.array([-d[1], d[0]]) / np.linalg.norm(d)
+        ell[:, i] = (pts - verts[i]) @ dell[i]
+        a, b, c = verts[(i-1)%n], verts[i], verts[(i+1)%n]
+        C[i] = 0.5 * abs((b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0]))
+    N  = np.zeros((P, n))
+    dN = np.zeros((P, n, 2))
+    for i in range(n):
+        others = [j for j in range(n) if j != (i-1)%n and j != i]
+        j1, j2 = others
+        N[:, i]     = C[i] * ell[:, j1] * ell[:, j2]
+        dN[:, i, :] = C[i] * (ell[:, j1:j1+1]*dell[j2] + ell[:, j2:j2+1]*dell[j1])
+    D  = N.sum(axis=1)
+    dD = dN.sum(axis=1)
+    return (dN * D[:, None, None] - N[:, :, None] * dD[:, None, :]) / D[:, None, None]**2
+
+# ── Serendip rationnel degré 2 (Laydi–Lesaint) 
+
+def _serendip_ref_basis(xi, eta):
+    """Base Serendip quadratique sur [-1,1]², 8 nœuds, forme (P,8)."""
+    xi, eta = np.asarray(xi, float), np.asarray(eta, float)
+    N = np.zeros((len(xi), 8))
+    N[:, 0] = 0.25*(1-xi)*(1-eta)*(-xi-eta-1)
+    N[:, 1] = 0.25*(1+xi)*(1-eta)*( xi-eta-1)
+    N[:, 2] = 0.25*(1+xi)*(1+eta)*( xi+eta-1)
+    N[:, 3] = 0.25*(1-xi)*(1+eta)*(-xi+eta-1)
+    N[:, 4] = 0.5*(1-xi**2)*(1-eta)
+    N[:, 5] = 0.5*(1+xi)*(1-eta**2)
+    N[:, 6] = 0.5*(1-xi**2)*(1+eta)
+    N[:, 7] = 0.5*(1-xi)*(1-eta**2)
+    return N
+
+def _serendip_ref_grad(xi, eta):
+    """∇_ξ de la base Serendip, forme (P,8,2)."""
+    xi, eta = np.asarray(xi, float), np.asarray(eta, float)
+    dxi  = np.zeros((len(xi), 8))
+    deta = np.zeros((len(xi), 8))
+    dxi[:, 0]  = 0.25*(-(1-eta)*(-xi-eta-1) + (1-xi)*(1-eta)*(-1))
+    dxi[:, 1]  = 0.25*( (1-eta)*( xi-eta-1) + (1+xi)*(1-eta)*( 1))
+    dxi[:, 2]  = 0.25*( (1+eta)*( xi+eta-1) + (1+xi)*(1+eta)*( 1))
+    dxi[:, 3]  = 0.25*(-(1+eta)*(-xi+eta-1) + (1-xi)*(1+eta)*(-1))
+    deta[:, 0] = 0.25*((1-xi)*(-(-xi-eta-1) + (1-eta)*(-1)))
+    deta[:, 1] = 0.25*((1+xi)*(-( xi-eta-1) + (1-eta)*(-1)))
+    deta[:, 2] = 0.25*((1+xi)*( ( xi+eta-1) + (1+eta)*( 1)))
+    deta[:, 3] = 0.25*((1-xi)*( (-xi+eta-1) + (1+eta)*( 1)))
+    dxi[:, 4]  = -xi*(1-eta);       dxi[:, 5]  =  0.5*(1-eta**2)
+    dxi[:, 6]  = -xi*(1+eta);       dxi[:, 7]  = -0.5*(1-eta**2)
+    deta[:, 4] = -0.5*(1-xi**2);    deta[:, 5] = -(1+xi)*eta
+    deta[:, 6] =  0.5*(1-xi**2);    deta[:, 7] = -(1-xi)*eta
+    return np.stack([dxi, deta], axis=-1)
+
+def _invert_TW(verts, pts):
+    """Inversion de T_W par itération de Newton : coordonnées physiques → référence."""
+    xi_eta = np.zeros((len(pts), 2))
+    for _ in range(30):
+        xi, eta = xi_eta[:, 0], xi_eta[:, 1]
+        N  = q1_ref_basis(xi, eta)
+        dN = q1_ref_grad(xi, eta)
+        J  = np.zeros((len(pts), 2, 2))
+        J[:, :, 0] = dN[:, :, 0] @ verts
+        J[:, :, 1] = dN[:, :, 1] @ verts
+        det = J[:, 0, 0]*J[:, 1, 1] - J[:, 0, 1]*J[:, 1, 0]
+        dxi_eta = np.einsum('pij,pj->pi', _jinv(J, det), pts - N @ verts)
+        xi_eta  = np.clip(xi_eta + dxi_eta, -1, 1)
+        if np.max(np.abs(dxi_eta)) < 1e-12:
+            break
+    return xi_eta
+
+def serendip_grad_phys(verts, pts_query):
+    """Gradients physiques ∇_x φ_i du Serendip k=2, forme (P,8,2)."""
+    xi_eta = _invert_TW(verts, pts_query)
+    xi, eta = xi_eta[:, 0], xi_eta[:, 1]
+    dN_ref = _serendip_ref_grad(xi, eta)
+    dq1    = q1_ref_grad(xi, eta)
+    J = np.zeros((len(pts_query), 2, 2))
+    J[:, :, 0] = dq1[:, :, 0] @ verts
+    J[:, :, 1] = dq1[:, :, 1] @ verts
+    det = J[:, 0, 0]*J[:, 1, 1] - J[:, 0, 1]*J[:, 1, 0]
+    return np.einsum('pji,pkj->pki', _jinv(J, det), dN_ref), np.abs(det)
+
+def serendip_dof_indices(nodes, quads):
+    """DDL globaux du Serendip k=2 : sommets + milieux d'arêtes (dédupliqués)."""
+    dof_coords  = list(nodes)
+    edge_to_dof = {}
+    next_id     = len(nodes)
+    quad_dofs   = []
+    for quad in quads:
+        ldofs = list(quad)
+        for i in range(4):
+            a, b = quad[i], quad[(i+1) % 4]
+            key = (min(a, b), max(a, b))
+            if key not in edge_to_dof:
+                edge_to_dof[key] = next_id
+                dof_coords.append(0.5 * (nodes[a] + nodes[b]))
+                next_id += 1
+            ldofs.append(edge_to_dof[key])
+        quad_dofs.append(ldofs)
+    return np.array(dof_coords), np.array(quad_dofs, dtype=int)
+
+# ── Assemblage ────────────────────────────────────────────────────────────────
+
+def assemble_wachspress_k1(nodes, quads, f_func, gauss_order=4):
+    """Matrice de rigidité et second membre pour Wachspress k=1."""
+    N_nodes = len(nodes)
+    rows, cols, vals = [], [], []
+    b = np.zeros(N_nodes)
+    xi_g, eta_g, w_g = gauss_2d(gauss_order)
+    for quad in quads:
+        verts = nodes[quad]
+        pts_g = ref_to_phys(verts, xi_g, eta_g)
+        phi   = wachspress_weights(verts, pts_g)
+        dphi  = wachspress_grad(verts, pts_g)
+        _, detJ = jacobian(verts, xi_g, eta_g)
+        jac_w = np.abs(detJ) * w_g
+        Kloc = np.einsum('p,pix,pjx->ij', jac_w, dphi, dphi)
+        bloc = np.einsum('p,p,pi->i', jac_w, f_func(pts_g[:,0], pts_g[:,1]), phi)
+        for li, gi in enumerate(quad):
+            b[gi] += bloc[li]
+            for lj, gj in enumerate(quad):
+                rows.append(gi); cols.append(gj); vals.append(Kloc[li, lj])
+    return sp.csr_matrix((vals, (rows, cols)), shape=(N_nodes, N_nodes)), b
+
+def assemble_serendip_k2(nodes, quads, f_func, gauss_order=5):
+    """Matrice de rigidité et second membre pour le Serendip k=2."""
+    dof_coords, quad_dofs = serendip_dof_indices(nodes, quads)
+    N_dof = len(dof_coords)
+    rows, cols, vals = [], [], []
+    b = np.zeros(N_dof)
+    xi_g, eta_g, w_g = gauss_2d(gauss_order)
+    for quad, qdofs in zip(quads, quad_dofs):
+        verts   = nodes[quad]
+        pts_g   = ref_to_phys(verts, xi_g, eta_g)
+        dphi, _ = serendip_grad_phys(verts, pts_g)
+        xi_eta  = _invert_TW(verts, pts_g)
+        phi     = _serendip_ref_basis(xi_eta[:, 0], xi_eta[:, 1])
+        _, detJ = jacobian(verts, xi_g, eta_g)
+        jac_w   = np.abs(detJ) * w_g
+        Kloc = np.einsum('p,pix,pjx->ij', jac_w, dphi, dphi)
+        bloc = np.einsum('p,p,pi->i', jac_w, f_func(pts_g[:,0], pts_g[:,1]), phi)
+        for li, gi in enumerate(qdofs):
+            b[gi] += bloc[li]
+            for lj, gj in enumerate(qdofs):
+                rows.append(gi); cols.append(gj); vals.append(Kloc[li, lj])
+    return sp.csr_matrix((vals, (rows, cols)), shape=(N_dof, N_dof)), b, dof_coords
+
+def assemble_q1(nodes, quads, f_func, gauss_order=4):
+    """Matrice de rigidité et second membre pour Q1 standard."""
+    N_nodes = len(nodes)
+    rows, cols, vals = [], [], []
+    b = np.zeros(N_nodes)
+    xi_g, eta_g, w_g = gauss_2d(gauss_order)
+    for quad in quads:
+        verts = nodes[quad]
+        pts_g = ref_to_phys(verts, xi_g, eta_g)
+        N_g   = q1_ref_basis(xi_g, eta_g)
+        J, detJ = jacobian(verts, xi_g, eta_g)
+        dphi  = np.einsum('pji,pkj->pki', _jinv(J, detJ), q1_ref_grad(xi_g, eta_g))
+        jac_w = np.abs(detJ) * w_g
+        Kloc  = np.einsum('p,pix,pjx->ij', jac_w, dphi, dphi)
+        bloc  = np.einsum('p,p,pi->i', jac_w, f_func(pts_g[:,0], pts_g[:,1]), N_g)
+        for li, gi in enumerate(quad):
+            b[gi] += bloc[li]
+            for lj, gj in enumerate(quad):
+                rows.append(gi); cols.append(gj); vals.append(Kloc[li, lj])
+    return sp.csr_matrix((vals, (rows, cols)), shape=(N_nodes, N_nodes)), b
+
+# ── Conditions aux limites et résolution ──────────────────────────────────────
+
+def apply_bc_and_solve(K, b, dof_coords, tol=1e-12):
+    """Dirichlet homogène sur ∂Ω ; résolution du système réduit."""
+    x, y = dof_coords[:, 0], dof_coords[:, 1]
+    bc   = np.where((x < tol) | (x > 1-tol) | (y < tol) | (y > 1-tol))[0]
+    free = np.setdiff1d(np.arange(len(b)), bc)
+    u    = np.zeros(len(b))
+    u[free] = spla.spsolve(K[free][:, free].tocsr(), b[free])
+    return u
+
+# ── Solution exacte et second membre ─────────────────────────────────────────
+
+def u_exact(x, y):    return np.sin(np.pi*x) * np.sin(np.pi*y)
+def f_rhs(x, y):      return 2*np.pi**2 * np.sin(np.pi*x) * np.sin(np.pi*y)
+def grad_u_exact(x, y):
+    return (np.pi * np.cos(np.pi*x) * np.sin(np.pi*y),
+            np.pi * np.sin(np.pi*x) * np.cos(np.pi*y))
+
+# ── Calcul des erreurs ────────────────────────────────────────────────────────
+
+def compute_errors_k1(nodes, quads, u_h, gauss_order=5):
+    """Erreurs L² et H¹ pour Wachspress k=1."""
+    xi_g, eta_g, w_g = gauss_2d(gauss_order)
+    eL2, eH1 = 0.0, 0.0
+    for quad in quads:
+        verts   = nodes[quad]
+        pts_g   = ref_to_phys(verts, xi_g, eta_g)
+        _, detJ = jacobian(verts, xi_g, eta_g)
+        jac_w   = np.abs(detJ) * w_g
+        u_loc   = u_h[quad]
+        eL2 += np.sum(jac_w * (wachspress_weights(verts, pts_g) @ u_loc
+                                - u_exact(pts_g[:,0], pts_g[:,1]))**2)
+        gx, gy = grad_u_exact(pts_g[:,0], pts_g[:,1])
+        diff = (np.einsum('pix,i->px', wachspress_grad(verts, pts_g), u_loc)
+                - np.stack([gx, gy], axis=-1))
+        eH1 += np.sum(jac_w * np.sum(diff**2, axis=-1))
+    return np.sqrt(eL2), np.sqrt(eH1)
+
+def compute_errors_q1(nodes, quads, u_h, gauss_order=5):
+    """Erreurs L² et H¹ pour Q1."""
+    xi_g, eta_g, w_g = gauss_2d(gauss_order)
+    eL2, eH1 = 0.0, 0.0
+    for quad in quads:
+        verts    = nodes[quad]
+        pts_g    = ref_to_phys(verts, xi_g, eta_g)
+        Ng       = q1_ref_basis(xi_g, eta_g)
+        J, detJ  = jacobian(verts, xi_g, eta_g)
+        dphi     = np.einsum('pji,pkj->pki', _jinv(J, detJ), q1_ref_grad(xi_g, eta_g))
+        jac_w    = np.abs(detJ) * w_g
+        u_loc    = u_h[quad]
+        eL2 += np.sum(jac_w * (Ng @ u_loc - u_exact(pts_g[:,0], pts_g[:,1]))**2)
+        gx, gy = grad_u_exact(pts_g[:,0], pts_g[:,1])
+        diff = np.einsum('pix,i->px', dphi, u_loc) - np.stack([gx, gy], axis=-1)
+        eH1 += np.sum(jac_w * np.sum(diff**2, axis=-1))
+    return np.sqrt(eL2), np.sqrt(eH1)
+
+def compute_errors_serendip(nodes, quads, u_h, dof_coords, quad_dofs, gauss_order=5):
+    """Erreurs L² et H¹ pour le Serendip k=2."""
+    xi_g, eta_g, w_g = gauss_2d(gauss_order)
+    eL2, eH1 = 0.0, 0.0
+    for quad, qdofs in zip(quads, quad_dofs):
+        verts   = nodes[quad]
+        pts_g   = ref_to_phys(verts, xi_g, eta_g)
+        xi_eta  = _invert_TW(verts, pts_g)
+        phi     = _serendip_ref_basis(xi_eta[:,0], xi_eta[:,1])
+        dphi, _ = serendip_grad_phys(verts, pts_g)
+        _, detJ = jacobian(verts, xi_g, eta_g)
+        jac_w   = np.abs(detJ) * w_g
+        u_loc   = u_h[qdofs]
+        eL2 += np.sum(jac_w * (phi @ u_loc - u_exact(pts_g[:,0], pts_g[:,1]))**2)
+        gx, gy = grad_u_exact(pts_g[:,0], pts_g[:,1])
+        diff = np.einsum('pix,i->px', dphi, u_loc) - np.stack([gx, gy], axis=-1)
+        eH1 += np.sum(jac_w * np.sum(diff**2, axis=-1))
+    return np.sqrt(eL2), np.sqrt(eH1)
+
+# Étude de convergence verifier avec les sections concernées 3 a 6 
+
+def rate(e1, e2):
+    return np.log2(e1 / e2) if e1 > 0 and e2 > 0 else float('nan')
+
+def run_convergence():
+    ns = [4, 8, 16, 32, 64]
+    res_wach, res_ser, res_q1 = [], [], []
+    print("Étude de convergence")
+    print("=" * 65)
+    for n in ns:
+        h = 1.0 / n
+        nodes, quads = make_perturbed_mesh(n)
+
+        K, b = assemble_wachspress_k1(nodes, quads, f_rhs)
+        u_wach = apply_bc_and_solve(K, b, nodes)
+        eL2_w, eH1_w = compute_errors_k1(nodes, quads, u_wach)
+        res_wach.append((h, eL2_w, eH1_w))
+
+        Kq, bq = assemble_q1(nodes, quads, f_rhs)
+        u_q1   = apply_bc_and_solve(Kq, bq, nodes)
+        eL2_q, eH1_q = compute_errors_q1(nodes, quads, u_q1)
+        res_q1.append((h, eL2_q, eH1_q))
+
+        print(f"  n={n:3d}  Wach L2={eL2_w:.3e} H1={eH1_w:.3e}  "
+              f"Q1 L2={eL2_q:.3e} H1={eH1_q:.3e}")
+
+        if n <= 32:
+            K2, b2, dc2 = assemble_serendip_k2(nodes, quads, f_rhs)
+            _, qd2 = serendip_dof_indices(nodes, quads)
+            u_ser  = apply_bc_and_solve(K2, b2, dc2)
+            eL2_s, eH1_s = compute_errors_serendip(nodes, quads, u_ser, dc2, qd2)
+            res_ser.append((h, eL2_s, eH1_s))
+            print(f"         Ser  L2={eL2_s:.3e} H1={eH1_s:.3e}")
+
+    return np.array(res_wach), np.array(res_ser), np.array(res_q1)
+
+def print_tables(res_wach, res_ser, res_q1):
+    def _fmt(k, res):
+        rL2 = f"{rate(res[k-1][1], res[k][1]):.2f}" if k > 0 else "—"
+        rH1 = f"{rate(res[k-1][2], res[k][2]):.2f}" if k > 0 else "—"
+        return res[k][1], res[k][2], rL2, rH1
+
+    hdr = f"{'n':>4}  {'||e||_L2':>14}  {'taux':>6}  {'|e|_H1':>14}  {'taux':>6}"
+    sep = "-" * 52
+
+    print("\nTableau 2 : Wachspress k=1");  print(hdr); print(sep)
+    for k, n in enumerate([4, 8, 16, 32, 64]):
+        L2, H1, rL2, rH1 = _fmt(k, res_wach)
+        print(f"{n:>4}  {L2:>14.3e}  {rL2:>6}  {H1:>14.3e}  {rH1:>6}")
+
+    print("\nTableau 3 : Serendip k=2");  print(hdr); print(sep)
+    for k, n in enumerate([4, 8, 16, 32]):
+        L2, H1, rL2, rH1 = _fmt(k, res_ser)
+        print(f"{n:>4}  {L2:>14.3e}  {rL2:>6}  {H1:>14.3e}  {rH1:>6}")
+
+    print("\nTableau 4 : Wachspress k=1 vs Q1 — erreurs L²")
+    print(f"{'n':>4}  {'Wachspress':>14}  {'taux':>6}  {'Q1':>14}  {'taux':>6}")
+    print(sep)
+    for k, n in enumerate([4, 8, 16, 32, 64]):
+        if n == 4: continue
+        print(f"{n:>4}  {res_wach[k][1]:>14.3e}  "
+              f"{rate(res_wach[k-1][1], res_wach[k][1]):>6.2f}  "
+              f"{res_q1[k][1]:>14.3e}  "
+              f"{rate(res_q1[k-1][1], res_q1[k][1]):>6.2f}")
+
+# ── Figures pour la version 90 du 3 avril ───────────────────────────────────────────────────────────────────
+
+def plot_figure10():
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5.5))
+    for ax, n, label in zip(axes, [6, 12],
+                            ['(a) Coarse mesh, n = 6', '(b) Fine mesh, n = 12']):
+        nodes, quads = make_perturbed_mesh(n)
+        ax.set_facecolor('#f0f2f5')
+        ax.add_collection(PatchCollection(
+            [MplPolygon(nodes[q], closed=True) for q in quads],
+            facecolor='#dce8f5', edgecolor='#3a6ea5', lw=0.9, alpha=0.85))
+        ax.add_collection(PatchCollection(
+            [MplPolygon(nodes[quads[len(quads)//2 + n//4]], closed=True)],
+            facecolor='#f4a534', edgecolor='#c07a00', lw=1.5, alpha=0.92))
+        ax.set(xlim=(-0.03, 1.03), ylim=(-0.03, 1.03), aspect='equal',
+               xlabel='x', ylabel='y', title=label)
+    fig.suptitle('Perturbed quadrilateral meshes (amplitude $0.30h$, formula (79))', fontsize=12, style='italic')
+    plt.tight_layout(rect=[0, 0.07, 1, 1])
+    try:
+        plt.savefig('figure10_perturbed_meshes.png', dpi=200, bbox_inches='tight')
+    except Exception as e:
+        print(f"Erreur lors de la sauvegarde de la figure 10 : {e}")
+    plt.close()
+
+
+def plot_figure11(res_wach, res_ser, res_q1):
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5.5))
+    c = {'w': '#1a6eb5', 's': '#2a9d55', 'q': '#d63c1f'}
+    h_ref = np.array([0.04, 0.25])
+
+    ax = axes[0]
+    ax.loglog(res_wach[:,0], res_wach[:,1], 'o-',  color=c['w'], lw=2, ms=7, label='Wachspress $k=1$')
+    ax.loglog(res_ser[:,0],  res_ser[:,1],  's-',  color=c['s'], lw=2, ms=7, label='Wachspress $k=2$ (Serendip)')
+    ax.loglog(res_q1[:,0],   res_q1[:,1],   '^--', color=c['q'], lw=2, ms=7, label='$Q_1$ standard')
+    ax.loglog(h_ref, 0.28*h_ref**2, 'k:',               lw=1.4, label='$O(h^2)$')
+    ax.loglog(h_ref, 0.05*h_ref**3, color='#555', ls='-.', lw=1.4, label='$O(h^3)$')
+    ax.set(xlabel='$h$', ylabel=r'$\|u-u_h\|_{L^2}$', title='(a) Erreur $L^2$')
+    ax.legend(fontsize=9.5, loc='lower right'); ax.grid(True, which='both', ls=':', alpha=0.5)
+
+    ax = axes[1]
+    ax.loglog(res_wach[:,0], res_wach[:,2], 'o-', color=c['w'], lw=2, ms=7, label='Wachspress $k=1$')
+    ax.loglog(res_ser[:,0],  res_ser[:,2],  's-', color=c['s'], lw=2, ms=7, label='Wachspress $k=2$')
+    ax.loglog(h_ref, 1.4*h_ref**1,   'k:',               lw=1.4, label='$O(h)$')
+    ax.loglog(h_ref, 0.25*h_ref**2,  color='#555', ls='-.', lw=1.4, label='$O(h^2)$')
+    ax.set(xlabel='$h$', ylabel=r'$|u-u_h|_{H^1}$', title='(b) Semi-norme $H^1$')
+    ax.legend(fontsize=9.5, loc='lower right'); ax.grid(True, which='both', ls=':', alpha=0.5)
+
+    fig.suptitle(
+        r'Figure 11 : Convergence — $u=\sin(\pi x)\sin(\pi y)$, '
+        r'$-\Delta u = f$ sur $(0,1)^2$, $u=0$ sur $\partial\Omega$',
+        fontsize=10.5, y=0.01, style='italic')
+    plt.tight_layout(rect=[0, 0.06, 1, 1])
+    try:
+        plt.savefig('figure11_convergence.png', dpi=200, bbox_inches='tight')
+    except Exception as e:
+         print(f"Erreur lors de la sauvegarde de la figure 11 : {e}")
+    plt.close()
+
+# ── Programme principal debuuggé le 3 avril───────────────────────────────────────────────────────
+
+if __name__ == '__main__':
+    print("Generating Figure 10...")
+    plot_figure10()
+
+    res_wach, res_ser, res_q1 = run_convergence()
+    print_tables(res_wach, res_ser, res_q1)
+
+    print("\nGenerating Figure 11...")
+    plot_figure11(res_wach, res_ser, res_q1)
+    
+    # === Guzel fait cet ajout le 3 avril pour  LA REMARQUE 7.1 (Forte perturbation) ===
+    print("\n" + "="*78)
+    print("Generating values for Remark 7.1 (Strong Perturbation, Amplitude 0.45h)")
+    print("="*78)
+    
+    for n in [4, 8, 16, 32]:
+        # On utilise exactement la même fonction géométrique, mais avec alpha=0.45
+        nodes, quads = make_perturbed_mesh(n, alpha=0.45)
+        
+        # Wachspress k=1
+        K_w, b_w = assemble_wachspress_k1(nodes, quads, f_rhs)
+        u_w = apply_bc_and_solve(K_w, b_w, nodes)
+        eL2_w, eH1_w = compute_errors_k1(nodes, quads, u_w)
+        
+        # Q1 standard
+        K_q, b_q = assemble_q1(nodes, quads, f_rhs)
+        u_q = apply_bc_and_solve(K_q, b_q, nodes)
+        eL2_q, eH1_q = compute_errors_q1(nodes, quads, u_q)
+        
+        # Calcul des taux de convergence
+        if n == 4:
+            prev_H1_w, prev_H1_q = eH1_w, eH1_q
+            print(f"n={n:2d} | Wach H1={eH1_w:.3e} (rate:  ---) | Q1 H1={eH1_q:.3e} (rate:  ---)")
+        else:
+            rate_w = np.log2(prev_H1_w / eH1_w)
+            rate_q = np.log2(prev_H1_q / eH1_q)
+            print(f"n={n:2d} | Wach H1={eH1_w:.3e} (rate: {rate_w:.2f}) | Q1 H1={eH1_q:.3e} (rate: {rate_q:.2f})")
+            prev_H1_w, prev_H1_q = eH1_w, eH1_q
+
+    print("\nDone. Fichiers sauvegardés dans le dossier courant.")
